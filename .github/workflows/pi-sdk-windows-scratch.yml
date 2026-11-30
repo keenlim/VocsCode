@@ -1,0 +1,55 @@
+name: PR 772 Windows Desktop E2E (offline)
+
+on:
+  push:
+    branches: ['scratch/pi-sdk-win-772-desktop-c89f561-IAWVxlZ8']
+
+permissions:
+  contents: read
+
+jobs:
+  windows-desktop:
+    name: Targeted Windows Desktop E2E (offline)
+    if: github.repository == 'keenlim/VocsCode' && github.ref_type == 'branch'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TEST_REVISION: 'c89f5614eb6b3e7a15f7c53876b485d90848c0ec'
+      PI_OFFLINE: '1'
+      PI_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the workflow-only commit and check out its exact parent
+        run: |
+          if ($env:RUNNER_OS -cne 'Windows') { throw 'Expected a native Windows runner' }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Wrong workflow commit' }
+          $parent = git show -s --format=%P HEAD
+          if ($LASTEXITCODE -ne 0 -or $parent -cne $env:TEST_REVISION) { throw 'Wrong test revision or more than one parent' }
+          $changes = @(git diff --name-status $env:TEST_REVISION HEAD)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 1 -or $changes[0] -cne "A`t.github/workflows/pi-sdk-windows-scratch.yml") {
+            throw 'Scratch commit must add only this workflow'
+          }
+          git checkout --detach $env:TEST_REVISION
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check out the test revision' }
+          $tested = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $tested -cne $env:TEST_REVISION) { throw 'Wrong checked-out revision' }
+          Write-Host "Workflow SHA: $head; tested SHA: $tested; runner OS: $env:RUNNER_OS"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install locked repository dependencies
+        run: npm ci --include=dev
+        env:
+          NODE_ENV: development
+      - name: Build the desktop and web bundles
+        run: npm run build
+      - name: Run guarded desktop suites without live providers
+        run: node scripts/e2e-guard.mjs tests/e2e.layout.test.ts tests/e2e.terminal.test.ts tests/e2e.files.test.ts tests/e2e.session-view.test.ts
