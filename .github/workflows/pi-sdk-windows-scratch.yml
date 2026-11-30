@@ -1,0 +1,81 @@
+name: Pi SDK Windows scratch verification
+
+on:
+  push:
+    branches: ['scratch/pi-sdk-win-772-9b7105d-fzMMCwsp']
+
+permissions:
+  contents: read
+
+jobs:
+  pi-windows:
+    name: Native Windows packaged Pi (offline)
+    if: github.repository == 'keenlim/VocsCode' && github.ref_type == 'branch'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TEST_REVISION: '9b7105df2a58a97457f6f0306c779870cb400e67'
+      PI_OFFLINE: '1'
+      PI_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the workflow-only commit and check out its exact parent
+        run: |
+          if ($env:RUNNER_OS -cne 'Windows') { throw 'Expected a native Windows runner' }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Wrong workflow commit' }
+          $parent = git show -s --format=%P HEAD
+          if ($LASTEXITCODE -ne 0 -or $parent -cne $env:TEST_REVISION) { throw 'Wrong test revision or more than one parent' }
+          $changes = @(git diff --name-status $env:TEST_REVISION HEAD)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 1 -or $changes[0] -cne "A`t.github/workflows/pi-sdk-windows-scratch.yml") {
+            throw 'Scratch commit must add only this workflow'
+          }
+          git checkout --detach $env:TEST_REVISION
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check out the test revision' }
+          $tested = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $tested -cne $env:TEST_REVISION) { throw 'Wrong checked-out revision' }
+          Write-Host "Workflow SHA: $head; tested SHA: $tested; runner OS: $env:RUNNER_OS"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install locked repository dependencies
+        run: npm ci --include=dev
+        env:
+          NODE_ENV: development
+      - name: Install Pi 0.87.0 outside the repository
+        id: pi_install
+        working-directory: ${{ runner.temp }}
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'pi-sdk-verification'
+          New-Item -ItemType Directory -Path $prefix | Out-Null
+          npm install --prefix "$prefix" --no-save --no-package-lock --no-audit --no-fund --registry=https://registry.npmjs.org '@earendil-works/pi-coding-agent@0.87.0'
+          if ($LASTEXITCODE -ne 0) { throw "Pi npm install failed ($LASTEXITCODE)" }
+          $dir = Join-Path $prefix 'node_modules/@earendil-works/pi-coding-agent'
+          $manifest = Get-Content -LiteralPath (Join-Path $dir 'package.json') -Raw | ConvertFrom-Json
+          if ($manifest.name -cne '@earendil-works/pi-coding-agent' -or $manifest.version -cne '0.87.0') { throw 'Wrong Pi installation' }
+          if (!(Test-Path -LiteralPath (Join-Path $prefix 'node_modules/.bin/pi.cmd') -PathType Leaf)) { throw 'Missing Pi npm Windows shim' }
+          "VOCS_CODE_PI_SDK_PACKAGE_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pi $($manifest.version): $dir"
+      - name: Build unpacked Windows app without publishing
+        run: npm run dist:dir -- --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Guarded Pi CLI and SDK E2E against the packaged app
+        timeout-minutes: 10
+        env:
+          HARNESS_E2E_EXE: ${{ github.workspace }}/dist/win-unpacked/Vocs Code.exe
+        run: |
+          if (!(Test-Path -LiteralPath $env:HARNESS_E2E_EXE -PathType Leaf)) { throw 'Missing packaged Windows executable' }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $env:HARNESS_E2E_EXE | Format-List Algorithm, Hash, Path
+          node scripts/e2e-guard.mjs tests/e2e.pi-sdk.test.ts
+      - name: Windows resolver and standalone worker fixture tests
+        if: ${{ !cancelled() && steps.pi_install.outcome == 'success' }}
+        timeout-minutes: 8
+        run: node node_modules/vitest/vitest.mjs run tests/pi-sdk-runtime.test.ts tests/pi-sdk-worker.test.ts
